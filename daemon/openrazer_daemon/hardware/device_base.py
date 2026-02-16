@@ -11,7 +11,7 @@ import inspect
 import logging
 import time
 import json
-import random
+from typing import Optional
 
 from openrazer_daemon.dbus_services.service import DBusService
 import openrazer_daemon.dbus_services.dbus_methods
@@ -29,31 +29,35 @@ class RazerDevice(DBusService):
     Sets up the logger, sets up DBus
     """
     OBJECT_PATH = '/org/razer/device/'
-    METHODS = []
+    METHODS: list[str] = []
 
-    EVENT_FILE_REGEX = None
+    EVENT_FILE_REGEX: Optional[re.Pattern] = None
 
-    USB_VID = None
-    USB_PID = None
+    USB_VID: int
+    USB_PID: int
     HAS_MATRIX = False
     DEDICATED_MACRO_KEYS = False
-    MATRIX_DIMS = None
-    POLL_RATES = None
-    DPI_MAX = None
+    MATRIX_DIMS: Optional[list[int]] = None
+    POLL_RATES: Optional[list[int]] = None
+    DPI_MAX: Optional[int] = None
+    DRIVER_MODE = False
 
     WAVE_DIRS = (1, 2)
 
     ZONES = ('backlight', 'logo', 'scroll', 'left', 'right', 'charging', 'fast_charging', 'fully_charged', 'channel1', 'channel2', 'channel3', 'channel4', 'channel5', 'channel6')
 
-    DEVICE_IMAGE = None
+    DEVICE_IMAGE: Optional[str] = None
 
-    def __init__(self, device_path, device_number, config, persistence, testing, additional_interfaces, additional_methods):
+    def __init__(self, device_path, device_number, config, persistence, testing, additional_interfaces, additional_methods, unknown_serial_counter):
 
         self.logger = logging.getLogger('razer.device{0}'.format(device_number))
         self.logger.info("Initialising device.%d %s", device_number, self.__class__.__name__)
 
         # Serial cache
         self._serial = None
+
+        # map of vid+pid to counter for serial numbers for unknown devices
+        self._unknown_serial_counter: dict[tuple[int, int], int] = unknown_serial_counter
 
         # Local storage key name
         self.storage_name = "UnknownDevice"
@@ -320,11 +324,20 @@ class RazerDevice(DBusService):
         if 'get_battery' in self.METHODS:
             self._init_battery_manager()
 
+        if self.DRIVER_MODE:
+            self.logger.info('Setting device to "driver" mode. Daemon will handle special functionality')
+            self.set_device_mode(0x03, 0x00)  # Driver mode
+
         self.restore_dpi_poll_rate()
         self.restore_brightness()
 
         if self.config.getboolean('Startup', "restore_persistence") is True:
             self.restore_effect()
+
+            # Some devices need setting a second time after encountering Razer Synapse on Windows
+            if self.config.getboolean('Startup', "persistence_dual_boot_quirk") is True:
+                self.logger.debug("Restoring effect persistence again (dual boot quirk)")
+                self.restore_effect()
 
     def send_effect_event(self, effect_name, *args):
         """
@@ -974,8 +987,19 @@ class RazerDevice(DBusService):
                     time.sleep(0.1)
                     self.logger.debug('getting serial: {0} count:{1}'.format(serial, count))
 
-            if serial == '' or serial == 'Default string' or serial == 'empty (NULL)' or serial == 'As printed in the D cover':
-                serial = 'UNKWN{0:012}'.format(random.randint(0, 4096))
+            # Known bad serials:
+            # - just an empty string
+            # - "Default string"
+            # - "empty (NULL)"
+            # - "As printed in the D cover"
+            # - hex: 01 01 01 01 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16
+            if not re.fullmatch(r"[\dA-Z]+", serial):
+                self.logger.warning("Invalid serial number found, using a generated one.")
+                self.logger.warning("Original value: %s" % serial)
+                vid, pid = self.get_vid_pid()
+                idx = self._unknown_serial_counter.get((vid, pid), 0)
+                self._unknown_serial_counter[(vid, pid)] = idx + 1
+                serial = "UNKNOWN_{0:04X}{1:04X}_{2:04d}".format(vid, pid, idx)
 
             self._serial = serial.replace(' ', '_')
 
@@ -1130,6 +1154,17 @@ class RazerDevice(DBusService):
         self.disable_notify = True
         self.disable_persistence = True
 
+        # Set device back to driver mode after e.g. suspend which resets the
+        # device to default device mode.
+        # NOTE: This is really the wrong place to put this, since this callback
+        # is for screensaver unlock, and not for 'wake up from suspend' or
+        # similar. Nevertheless for now this seems to be the best place for
+        # this and should resolve some issues with macro keys not working after
+        # suspend.
+        if self.DRIVER_MODE:
+            self.logger.info('Setting device back to "driver" mode.')
+            self.set_device_mode(0x03, 0x00)  # Driver mode
+
         self.restore_brightness()
         self._resume_device()
 
@@ -1168,6 +1203,13 @@ class RazerDevice(DBusService):
                 dpi_func = getattr(self, "getDPI", None)
                 if dpi_func is not None:
                     self.dpi = dpi_func()
+
+            if self.DRIVER_MODE:
+                # Set back to device mode
+                try:
+                    self.set_device_mode(0x00, 0x00)  # Device mode
+                except FileNotFoundError:
+                    pass
 
             self._close()
 
